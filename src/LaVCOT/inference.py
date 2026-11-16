@@ -379,7 +379,7 @@ def inference_rl_batch(prompt_inputs, generation_config, model, tokenizer,
         pointer_mask &= attention_mask.bool()
         if not use_placeholder:
             pointer_mask[:, :prompt_length] = False
-        if not pointer_mask.any() or "image_grid_thw" not in expanded:
+        if "image_grid_thw" not in expanded:
             return predictions
         outputs = model(input_ids=sequences, attention_mask=attention_mask,
                         **expanded, output_hidden_states=True, return_dict=True, use_cache=False)
@@ -394,21 +394,26 @@ def inference_rl_batch(prompt_inputs, generation_config, model, tokenizer,
             grids = expanded["image_grid_thw"][grid_offset:grid_offset + image_count]
             grid_offset += image_count
             positions = pointer_mask[index].nonzero(as_tuple=True)[0]
-            if positions.numel() == 0 or image_count != 1:
-                continue
-            temporal, height, width = grids[0].tolist()
-            if temporal != 1:
-                continue
-            height, width = height // merge, width // merge
-            image_hidden = hidden[index][sequences[index] == image_token_id]
-            if image_hidden.shape[0] != height * width:
-                raise ValueError("Image grid and visual token count do not match.")
-            pointer_hidden = hidden[index, positions[0]].unsqueeze(0)
+            valid_pointer = positions.numel() > 0 and image_count == 1
+            if valid_pointer:
+                temporal, height, width = grids[0].tolist()
+                valid_pointer = temporal == 1
+            if valid_pointer:
+                height, width = height // merge, width // merge
+                image_hidden = hidden[index][sequences[index] == image_token_id]
+                if image_hidden.shape[0] != height * width:
+                    raise ValueError("Image grid and visual token count do not match.")
+                pointer_hidden = hidden[index, positions[0]].unsqueeze(0)
+            else:
+                image_hidden = hidden[index, :1]
+                pointer_hidden = hidden[index, :1]
             if enable_hidden_noise:
                 noise = torch.randn_like(pointer_hidden) * pointer_noise_sigma
                 pointer_hidden = pointer_hidden + noise
                 pred["pointer_noise"] = noise.detach()
             logits = head.projection_dec(pointer_hidden) @ head.projection_enc(image_hidden).transpose(0, 1)
+            if not valid_pointer:
+                continue
             logits = logits.float() / (head.d_model ** 0.5)
             distribution = torch.distributions.Categorical(logits=logits[0] / patch_sample_tau)
             action = distribution.sample()

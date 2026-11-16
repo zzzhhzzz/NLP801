@@ -346,46 +346,23 @@ class Qwen2VLGRPOTrainer(Trainer):
     def _prepare_inputs(self, inputs: dict[str, Union[torch.Tensor, Any]]) -> dict[str, Union[torch.Tensor, Any]]:
         return inputs
 
-    def _crop_image_for_next_stage(self, output_text, origin_image, crop_bbox_to_cal_iou, input_width, input_height, width, height):
+    def _crop_image_for_next_stage(self, prediction, origin_image):
+        bbox = prediction.get("chosen_bbox")
+        if not prediction.get("valid_pointer", False) or bbox is None:
+            return origin_image.copy()
+        if len(bbox) != 4 or not all(np.isfinite(value) for value in bbox):
+            return origin_image.copy()
+        x0, y0, x1, y1 = [min(1.0, max(0.0, float(value))) for value in bbox]
+        if x1 <= x0 or y1 <= y0:
+            return origin_image.copy()
+        width, height = origin_image.size
+        crop_width = min(width, max(28, int(np.ceil((x1 - x0) * width))))
+        crop_height = min(height, max(28, int(np.ceil((y1 - y0) * height))))
+        left = max(0, min(width - crop_width, int((x0 + x1) * width / 2 - crop_width / 2)))
+        top = max(0, min(height - crop_height, int((y0 + y1) * height / 2 - crop_height / 2)))
+        return origin_image.crop((left, top, left + crop_width, top + crop_height))
 
-        img_with_bboxes = origin_image.copy()
-
-        pattern = r"\[\s*(\d+\.?\d*)\s*,\s*(\d+\.?\d*)\s*,\s*(\d+\.?\d*)\s*,\s*(\d+\.?\d*)\s*\]"
-        try:
-            bbox = [list(map(float, match)) for match in re.findall(pattern, output_text[0])][0]
-        except Exception as e:
-            bbox = []
-        crop_bbox_to_cal_iou.append(cal_bbox_for_iou(bbox, input_width, input_height, width, height))
-
-        if not bbox:
-            pass
-            # print(f"no bbox:{output_text}")
-        else:
-            bbox = bbox_adjust(bbox, input_width, input_height, width, height, min_size=28)
-            if bbox:
-                # draw = ImageDraw.Draw(img_with_bboxes)
-                # draw.rectangle(bbox, outline="red", width=2)
-                img_with_bboxes = img_with_bboxes.crop(bbox)
-            
-        # timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        # img_box_path = os.path.join("/map-vepfs/caomeng/code/MoBA/Video-CoT/output_r1/debug_img/", f"imagebox{i}_{timestamp}.png")
-        # img_with_bboxes.save(img_box_path, "PNG")
-        return img_with_bboxes
-
-    def _get_bbox_for_last_stage(self, output_text, origin_image, crop_bbox_to_cal_iou, input_width, input_height, width, height):
-
-        img_with_bboxes = origin_image.copy()
-
-        pattern = r"\[\s*(\d+\.?\d*)\s*,\s*(\d+\.?\d*)\s*,\s*(\d+\.?\d*)\s*,\s*(\d+\.?\d*)\s*\]"
-        try:
-            bbox = [list(map(float, match)) for match in re.findall(pattern, output_text[0])][0]
-        except Exception as e:
-            bbox = []
-            # print("ERROR:" + output_text[0])
-
-        crop_bbox_to_cal_iou.append(cal_bbox_for_iou(bbox, input_width, input_height, width, height))
-
-    def _prepare_for_stage2(self, origin_prompt, origin_problem, input_width, input_height, combined_images, image_stage2, bbox):
+    def _prepare_for_stage2(self, origin_prompt, origin_problem, combined_images, image_stage2, output_text):
 
         next_stage_entry = {
             "role": "user",
@@ -401,31 +378,11 @@ class Qwen2VLGRPOTrainer(Trainer):
         origin_prompt.extend([
         {
             "role": "assistant",
-            "content": [{"type": "text", "text": str(bbox).split("<|im_end|>", 1)[0].split("<|endoftext|>", 1)[0].strip()}]
+            "content": [{"type": "text", "text": output_text.split("<|im_end|>", 1)[0].split("<|endoftext|>", 1)[0].strip()}]
         },
         copy.deepcopy(next_stage_entry)
         ])
 
-        # stage_two_prompt = {
-        #     "prompt": [
-        #     {
-        #         "role": "user",
-        #         "content": [
-        #             {"type": "image"},
-        #             {"type": "text", "text": STAGE_ONE_TEMPLATE.format(Question=origin_problem, input_width=input_width, input_height=input_height)},
-        #         ],
-        #     },
-        #     {"role": "assistant", "content": [{"type": "text", "text": f"{bbox}"}]},
-        #     {
-        #         "role": "user",
-        #         "content": [
-        #             {"type": "image"},
-        #             {"type": "text", "text": STAGE_ONE_TEMPLATE.format(Question=origin_problem, input_width=input_width, input_height=input_height)},
-        #         ],
-        #     },
-        #     ]
-        # }
-        # message_stage2 = stage_two_prompt.get('prompt')
         combined_images.append(image_stage2)
         return origin_prompt, combined_images
 
@@ -448,199 +405,65 @@ class Qwen2VLGRPOTrainer(Trainer):
         prompt_stage2_inputs = super()._prepare_inputs(prompt_stage2_inputs)
         return prompt_stage2_inputs        
 
+    def _generate_two_stage(self, model, inputs):
+        if not inputs or self.num_generations_stage1 < 1 or self.num_generations < 1:
+            raise ValueError("Two-stage generation requires inputs and positive generation counts.")
+        messages = []
+        images = []
+        for example in inputs:
+            prompt = copy.deepcopy(example["prompt"])
+            if "image" in example:
+                prompt[0]["content"][0]["image"] = example["image"]
+            image_inputs, video_inputs = process_vision_info(prompt)
+            if video_inputs or image_inputs is None or len(image_inputs) != 1:
+                raise ValueError("LaVCOT grounding requires one image per question.")
+            messages.append(prompt)
+            images.append(image_inputs)
+        prompt_inputs = self._generate_for_stage2_batch(messages, images)
+        stage1_config = copy.deepcopy(self.generation_config)
+        stage1_config.num_return_sequences = self.num_generations_stage1
+        predictions_stage1 = inference_rl_batch(
+            prompt_inputs, stage1_config, model, self.processing_class.tokenizer,
+            use_placeholder=False, topk=5, conv_iteration=1,
+        )
+        if len(predictions_stage1) != len(inputs) * self.num_generations_stage1:
+            raise ValueError("Stage-one generation returned an unexpected number of predictions.")
+        stage2_messages = []
+        stage2_images = []
+        selected_predictions = []
+        for source_index, example in enumerate(inputs):
+            for generation_index in range(self.num_generations):
+                prediction_index = source_index * self.num_generations_stage1 + generation_index % self.num_generations_stage1
+                prediction = predictions_stage1[prediction_index]
+                crop = self._crop_image_for_next_stage(prediction, images[source_index][0])
+                prompt, combined_images = self._prepare_for_stage2(
+                    copy.deepcopy(messages[source_index]), example["problem"],
+                    list(images[source_index]), crop, prediction["output_text"],
+                )
+                stage2_messages.append(prompt)
+                stage2_images.append(combined_images)
+                selected_predictions.append(prediction)
+        stage2_inputs = self._generate_for_stage2_batch(stage2_messages, stage2_images)
+        stage2_config = copy.deepcopy(self.generation_config)
+        stage2_config.num_return_sequences = 1
+        predictions_stage2 = inference_rl_batch(
+            stage2_inputs, stage2_config, model, self.processing_class.tokenizer,
+            use_placeholder=False, topk=5, conv_iteration=2,
+        )
+        if len(predictions_stage2) != len(selected_predictions):
+            raise ValueError("Stage-two generation returned an unexpected number of predictions.")
+        return selected_predictions, predictions_stage2, stage2_inputs
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
             raise ValueError("The GRPOTrainer does not support returning outputs")
-    
-        # print(f"inputs---{inputs}")
-        origin_problem = inputs[0]["problem"]
-        prompts = [x["prompt"] for x in inputs]
-        # print(prompts)
-
-        # prompts_text = [maybe_apply_chat_template(example, self.processing_class)["prompt"] for example in inputs]
-        prompts_text = self.processing_class.apply_chat_template(inputs[0]['prompt'],tokenize=False, add_generation_prompt=True, add_vision_id=True)
-        # print(f"prompts_text1---{prompts_text}")
-        if "image" in inputs[0]:
-            # images = [x["image"] for x in inputs]
-            images = []
-            for (cur_idx, cur_input) in enumerate(inputs):
-                copy_input = cur_input.copy()
-                copy_input['prompt'][0]['content'][0]['image'] = inputs[cur_idx]["image"]
-                # print(inputs[cur_idx]["image"])
-                # copy_input['prompt'][2]['content'][0]['image'] = inputs[cur_idx]["image"]
-                # copy_input['prompt'][2]['content'][0]['image'] = "/home/meng/GRPO/src/data/test_img2.png"
-                images.append(process_vision_info(copy_input["prompt"])[0])
-                # print(images)
-
-            images = images[0]
-
-        # print(f"images---{images}")
-        prompt_inputs = self.processing_class(
-            text=prompts_text,
-            images=images if "image" in inputs[0] else None,
-            videos=None,
-            return_tensors="pt",
-            padding=True,
-            padding_side="left",
-            add_special_tokens=False,
-        )
-        # import pdb
-        # pdb.set_trace()
-        
-        prompt_inputs = super()._prepare_inputs(prompt_inputs)
-        prompt_ids, prompt_mask = prompt_inputs["input_ids"], prompt_inputs["attention_mask"]
-        # pixel_values = prompt_inputs["pixel_values"]
-        # image_grid_thw = prompt_inputs["image_grid_thw"]
-        input_height = prompt_inputs['image_grid_thw'][0][1]*14
-        input_width = prompt_inputs['image_grid_thw'][0][2]*14
-        # width, height = images[0][0].size
-        width, height = images[0].size
-
-        if self.max_prompt_length is not None:
-            prompt_ids = prompt_ids[:, -self.max_prompt_length :]
-            prompt_mask = prompt_mask[:, -self.max_prompt_length :]
-
+        prompts = [example["prompt"] for example in inputs]
         with unwrap_model_for_generation(model, self.accelerator) as unwrapped_model:
-
-            num_generations = self.generation_config.num_return_sequences   ## 8
-            temp_generation_config = copy.deepcopy(self.generation_config)
-            temp_generation_config.num_return_sequences = self.num_generations_stage1
-
-            # all_completions = []
-            all_completions = [None] * num_generations
-
-            crop_bbox_to_cal_iou_stage1 = []
-            crop_bbox_to_cal_iou_stage2 = []
-
-            prompt_pixel_values = []
-            prompt_image_grid_thw = []
-            prompt_for_generation = [inputs[0]['prompt'][:] for _ in range(num_generations)]
-            all_images_final_list = [copy.deepcopy(images) for _ in range(num_generations)]   ## for loss and KL computation
-
             with torch.no_grad():
-                # ---- Stage 1 并行生成 ---- temp_generation_config.num_return_sequences = 8
-                completion_stage1 = unwrapped_model.generate(**prompt_inputs, generation_config=temp_generation_config)
-
-                # outputs: [num_return_sequences, seq_len]，需要reshape成list
-                generated_ids_list = []
-                input_length = prompt_inputs["input_ids"].shape[1]
-                for out_ids in completion_stage1:
-                    generated_ids_list.append(out_ids[input_length:])
-
-                output_text_stage1_list = self.processing_class.batch_decode(
-                    generated_ids_list, skip_special_tokens=False, clean_up_tokenization_spaces=False
+                predictions_stage1, predictions_stage2, prompt_stage2_inputs = self._generate_two_stage(
+                    unwrapped_model, inputs
                 )
-
-                del generated_ids_list
-                gc.collect(); torch.cuda.empty_cache()
-
-                original_list = output_text_stage1_list
-                repeat_factor = num_generations // len(original_list)
-                output_text_stage1_list = (original_list * repeat_factor)[:num_generations]
-                completion_stage1 = list(completion_stage1)
-                completion_stage1 = (completion_stage1 * repeat_factor)[:num_generations]
-                iteration = 0
-                
-                # while self.accelerator.reduce(torch.tensor(len(all_completions) < num_generations, device=self.accelerator.device).int()).item() > 0:
-                while self.accelerator.reduce(torch.tensor(any(x is None for x in all_completions), device=self.accelerator.device).int()).item() > 0:
-
-                    messages_stage2_list = []
-                    all_images_stage2_list = []
-                    # print(f"Len_output_stage1_list---{len(output_text_stage1_list)}---iteration---{iteration}")
-                    for idx in range(len(output_text_stage1_list)):
-
-                        
-                        if all_completions[idx] is None:
-                            if iteration >= 1:
-                            # if "<answer>" in output_text_stage1_list[idx]:
-                                all_completions[idx] = completion_stage1[idx].unsqueeze(0)
-                        
-                            else:
-                                img_with_bboxes_stage2 = self._crop_image_for_next_stage(
-                                    [output_text_stage1_list[idx]], images[0],
-                                    crop_bbox_to_cal_iou_stage1, input_width, input_height, width, height
-                                )
-                                # combined_images = copy.deepcopy(images)
-                        
-                                prompt_for_generation[idx], all_images_final_list[idx] = self._prepare_for_stage2(
-                                    prompt_for_generation[idx], origin_problem, input_width, input_height,
-                                    all_images_final_list[idx], img_with_bboxes_stage2, output_text_stage1_list[idx]
-                                )
-                                messages_stage2_list.append(prompt_for_generation[idx])
-                                all_images_stage2_list.extend(all_images_final_list[idx])
-
-                    if messages_stage2_list:
-                        # prompt_stage2_inputs = self._generate_for_stage2_batch(messages_stage2_list, all_images_stage2_list)
-                        prompt_stage2_inputs = self._generate_for_stage2_batch(prompt_for_generation, all_images_final_list)
-                        temp_stage2_config = copy.deepcopy(temp_generation_config)
-                        temp_stage2_config.num_return_sequences = 1
-                        
-                        ## completion_stage2
-                        completion_stage1 = unwrapped_model.generate(**prompt_stage2_inputs, generation_config=temp_stage2_config)
-
-                        generated_ids_trimmed = [
-                            out_ids[len(in_ids) :] for in_ids, out_ids in zip(prompt_stage2_inputs.input_ids, completion_stage1)
-                        ]
-                        ## output_text_stage2_list
-                        output_text_stage1_list = self.processing_class.batch_decode(
-                            generated_ids_trimmed, skip_special_tokens=False, clean_up_tokenization_spaces=False
-                        )
-                    else:
-                        dummy_config = copy.deepcopy(temp_generation_config)
-                        dummy_config.num_return_sequences = 1
-                        dummy_input = {
-                            "input_ids": torch.tensor([[self.tokenizer.pad_token_id]], device=self.accelerator.device),
-                            "attention_mask": torch.tensor([[1]], device=self.accelerator.device),
-                        }
-                        _ = unwrapped_model.generate(**dummy_input, generation_config=dummy_config)
-                    iteration += 1
-
-                ## For loss and KL computation
-                # print(prompt_for_generation)
-                # print(all_images_final_list)
-                prompt_stage2_inputs = self._generate_for_stage2_batch(prompt_for_generation, all_images_final_list)
-                # print(prompt_stage2_inputs)
-                # print(f"all_completions---{all_completions}")
-                # # ---- Stage 2 ----
-                # messages_stage2_list = []
-                # all_images_stage2_list = []
-                # for idx in range(num_generations):
-                #     combined_images = copy.deepcopy(images)
-                #     img_with_bboxes_stage2 = self._crop_image_for_next_stage(
-                #         [output_text_stage1_list[idx]], images[0],
-                #         crop_bbox_to_cal_iou_stage1, input_width, input_height, width, height
-                #     )
-
-                #     message_stage2, combined_images = self._prepare_for_stage2(
-                #         origin_problem, input_width, input_height,
-                #         combined_images, img_with_bboxes_stage2, output_text_stage1_list[idx]
-                #     )
-                #     messages_stage2_list.append(message_stage2)
-                #     all_images_stage2_list.extend(combined_images)
-
-                # prompt_stage2_inputs = self._generate_for_stage2_batch(messages_stage2_list, all_images_stage2_list)
-                # temp_stage2_config = copy.deepcopy(temp_generation_config)
-                # temp_stage2_config.num_return_sequences = 1
-
-                # completion_stage2 = unwrapped_model.generate(**prompt_stage2_inputs, generation_config=temp_stage2_config)
-
-                # generated_ids_trimmed = [
-                #     out_ids[len(in_ids) :] for in_ids, out_ids in zip(prompt_stage2_inputs.input_ids, completion_stage2)
-                # ]
-                # output_text_stage2_list = self.processing_class.batch_decode(
-                #     generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
-                # )
-
-                # for idx in range(num_generations):
-
-                #     all_completions.append(completion_stage2[idx].unsqueeze(0)) 
-                #     self._get_bbox_for_last_stage(
-                #         [output_text_stage2_list[idx]], images[0],
-                #         crop_bbox_to_cal_iou_stage2, input_width, input_height, width, height
-                #     )
-
-                del output_text_stage1_list, completion_stage1, prompt_for_generation, all_images_final_list
-                gc.collect(); torch.cuda.empty_cache()
+            all_completions = [prediction["generated_ids_list"].unsqueeze(0) for prediction in predictions_stage2]
 
             # Stack all completions and pad if needed
             max_length = max(completion.size(1) for completion in all_completions)
@@ -650,8 +473,11 @@ class Qwen2VLGRPOTrainer(Trainer):
             for completion in all_completions:
 
                 _seq = completion[0]
-                start_pattern = torch.tensor([151644, 77091, 198], device=_seq.device)  # 保证同设备
-                end_token = torch.tensor(151645, device=_seq.device)
+                start_pattern = torch.tensor(
+                    self.processing_class.tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False),
+                    device=_seq.device,
+                )
+                end_token = self.processing_class.tokenizer.convert_tokens_to_ids("<|im_end|>")
                 # print(f"seq--{_seq}")
                 sample_indices = []
                 start_indices = (_seq.unfold(0, len(start_pattern), 1) == start_pattern).all(dim=1).nonzero(as_tuple=True)[0]
@@ -697,7 +523,20 @@ class Qwen2VLGRPOTrainer(Trainer):
         # print("completion_ids:", completion_ids.tolist())
         # print("completion_mask:", completion_mask.shape)
         prompt_stage2_inputs.pop("input_ids")
-        prompt_stage2_inputs.pop("attention_mask")
+        prompt_attention_mask = prompt_stage2_inputs.pop("attention_mask")
+        generation_length = prompt_completion_ids.shape[1] - prompt_attention_mask.shape[1]
+        generated_ids = prompt_completion_ids[:, -generation_length:] if generation_length else prompt_completion_ids[:, :0]
+        eos_ids = self.generation_config.eos_token_id
+        if eos_ids is None:
+            eos_ids = self.processing_class.tokenizer.eos_token_id
+        eos_ids = eos_ids if isinstance(eos_ids, (list, tuple)) else [eos_ids]
+        is_eos = torch.zeros_like(generated_ids, dtype=torch.bool)
+        for eos_id in eos_ids:
+            if eos_id is not None:
+                is_eos |= generated_ids == eos_id
+        generated_mask = (is_eos.long().cumsum(-1) - is_eos.long() == 0).long()
+        prompt_stage2_inputs["attention_mask"] = torch.cat([prompt_attention_mask, generated_mask], dim=1)
+        completion_mask *= prompt_stage2_inputs["attention_mask"]
         print("Loss Computation")
         # if "image" in inputs[0]:
             # prompt_stage2_inputs["pixel_values"] = prompt_stage2_inputs["pixel_values"].repeat(len(prompt_completion_ids), 1)
@@ -735,10 +574,11 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         # Decode the generated completions
         ### 之前completion_ids做了截断，现在没有
-        completions = self.processing_class.batch_decode(completion_ids, skip_special_tokens=False)
-        if is_conversational(inputs[0]):
-            completions = [re.findall(r"<\|im_start\|>assistant\n(.*?)(?=<\|im_end\|>|<\|endoftext\|>|<\|im_start\|>|\Z)", completion, re.S) for completion in completions]
-            # completions = [[{"role": "assistant", "content": completion}] for completion in completions]
+        completions = [
+            [first["output_text"].split("<|im_end|>", 1)[0].split("<|endoftext|>", 1)[0].strip(),
+             second["output_text"].split("<|im_end|>", 1)[0].split("<|endoftext|>", 1)[0].strip()]
+            for first, second in zip(predictions_stage1, predictions_stage2)
+        ]
 
         # Compute the rewards
         prompts = [prompt for prompt in prompts for _ in range(self.num_generations)]
