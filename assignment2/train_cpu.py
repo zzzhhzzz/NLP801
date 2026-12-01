@@ -7,6 +7,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.multiclass import OneVsRestClassifier
 from sklearn.pipeline import FeatureUnion
 from sklearn.preprocessing import MultiLabelBinarizer
+from sklearn.svm import LinearSVC
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
@@ -17,9 +18,15 @@ CHARACTER_TFIDF_MIN_DF = 2
 
 LOGREG_C = 1.0
 LOGREG_CLASS_WEIGHT = None
-LOGREG_MAX_ITER = 100
+LOGREG_MAX_ITER = 1000
 LOGREG_THRESHOLD = 0.10
 
+SVM_C = 1.0
+SVM_CLASS_WEIGHT = None
+SVM_MAX_ITER = 1000
+SVM_THRESHOLD = 0.0
+
+USE_SVM = True
 USE_CHARACTER_FEATURES = True
 
 
@@ -51,14 +58,21 @@ def main(use_character_features=USE_CHARACTER_FEATURES):
     train_features = vectorizer.fit_transform([example["text"] for example in train])
     val_features = vectorizer.transform([example["text"] for example in val])
 
-    classifier = LogisticRegression(
-        C=LOGREG_C,
-        class_weight=LOGREG_CLASS_WEIGHT,
-        max_iter=LOGREG_MAX_ITER,
-    )
+    if USE_SVM:
+        classifier = LinearSVC(
+            C=SVM_C, class_weight=SVM_CLASS_WEIGHT, max_iter=SVM_MAX_ITER
+        )
+    else:
+        classifier = LogisticRegression(
+            C=LOGREG_C, class_weight=LOGREG_CLASS_WEIGHT, max_iter=LOGREG_MAX_ITER
+        )
     model = OneVsRestClassifier(classifier)
     model.fit(train_features, train_labels)
-    predictions = encoder.inverse_transform(model.predict_proba(val_features) >= LOGREG_THRESHOLD)
+    if USE_SVM:
+        predicted_labels = model.decision_function(val_features) > SVM_THRESHOLD
+    else:
+        predicted_labels = model.predict_proba(val_features) >= LOGREG_THRESHOLD
+    predictions = encoder.inverse_transform(predicted_labels)
 
     output_dir = DATA_DIR / "val_output"
     output_dir.mkdir(exist_ok=True)
