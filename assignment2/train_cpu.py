@@ -20,7 +20,7 @@ LOGREG_CLASS_WEIGHT = None
 LOGREG_MAX_ITER = 100
 LOGREG_THRESHOLD = 0.10
 
-USE_CHARACTER_FEATURES = False
+USE_CHARACTER_FEATURES = True
 
 
 def write_tsv(path, examples, label_sets):
@@ -44,7 +44,7 @@ def main(use_character_features=USE_CHARACTER_FEATURES):
     vectorizer = TfidfVectorizer(ngram_range=TFIDF_NGRAM_RANGE, min_df=TFIDF_MIN_DF)
     if use_character_features:
         char_vectorizer = TfidfVectorizer(
-            analyzer="char_wb", char_ngram_range=CHARACTER_TFIDF_NGRAM_RANGE, char_min_df=CHARACTER_TFIDF_MIN_DF
+            analyzer="char_wb", ngram_range=CHARACTER_TFIDF_NGRAM_RANGE, min_df=CHARACTER_TFIDF_MIN_DF
         )
         vectorizer = FeatureUnion([("word", vectorizer), ("char", char_vectorizer)])
 
