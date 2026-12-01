@@ -29,7 +29,7 @@ def main():
 
     article_ids = sorted({example["article_id"] for example in examples})
     random.Random(42).shuffle(article_ids)
-    validation_ids = set(article_ids[:len(article_ids) // 5])
+    validation_ids = set(article_ids[:len(article_ids) // 10])
 
     output = DATA_DIR / "prepared/train_en.jsonl"
     output.parent.mkdir(exist_ok=True)
