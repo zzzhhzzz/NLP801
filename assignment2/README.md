@@ -6,6 +6,7 @@ We implement a CPU baseline for Subtask 1 (English).
 
 - Python 3.12
 - scikit-learn 1.9.1
+
 Run all commands from the repository root.
 
 ## Prepare the data
