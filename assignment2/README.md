@@ -11,6 +11,8 @@ Run all commands from the repository root.
 
 ## Prepare the data
 
+Download and extract the dataset into `assignment2/data/`.
+
 ```bash
 python3 assignment2/prepare_data.py
 cp assignment2/data/1_initial-training-data/subtask1/SEMEVAL23_FRAMING_INITIAL_TRAIN-A/labels.txt assignment2/data/prepared/labels.txt
